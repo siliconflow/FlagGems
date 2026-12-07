@@ -1068,7 +1068,9 @@ def _cudnn_attn_bwd_gems(
     # FlagGems Triton kernel expects 3-D lse (B, H, S); the forward now
     # returns the raw 4-D tensor so that the aten reference (cuDNN) is happy.
     lse_3d = lse.squeeze(-1) if lse.dim() == 4 else lse
-    return flag_gems.ops.scaled_dot_product_cudnn_attention_backward(
+    # The IX implementation is registered on the public FlagGems namespace.
+    ops = flag_gems if flag_gems.vendor_name == "iluvatar" else flag_gems.ops
+    return ops.scaled_dot_product_cudnn_attention_backward(
         dOut_bhsd,
         Q_bhsd,
         K_bhsd,
