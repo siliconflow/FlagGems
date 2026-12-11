@@ -98,17 +98,19 @@ def _corex_flash_probability(
     WR: tl.constexpr,
     TOP_LEFT_CAUSAL: tl.constexpr,
     TWO_STEP_SCALE: tl.constexpr = False,
+    ALIGNED: tl.constexpr = False,
 ):
     scores = tl.dot(q, tl.trans(k))
     offset = 0 if TOP_LEFT_CAUSAL else sk - sq
     distance = m[:, None] + offset - n[None, :]
-    valid = (m[:, None] < sq) & (n[None, :] < sk)
+    # Native forward uses +inf for empty rows; mathematical oracles may use -inf.
+    valid = (lse[:, None] != float("inf")) & (lse[:, None] != -float("inf"))
+    if not ALIGNED:
+        valid &= (m[:, None] < sq) & (n[None, :] < sk)
     if WL >= 0:
         valid &= distance <= WL
     if WR >= 0:
         valid &= distance >= -WR
-    # Native forward uses +inf for empty rows; mathematical oracles may use -inf.
-    valid &= (lse[:, None] != float("inf")) & (lse[:, None] != -float("inf"))
     if STATE_FORMAT == "gems":
         probability = libdevice.exp(scores * scale - lse[:, None])
     elif TWO_STEP_SCALE:
@@ -217,6 +219,8 @@ def _corex_flash_bwd_dq(
     BN: tl.constexpr,
     WRITE_DELTA: tl.constexpr = True,
     FULL_PRECISION: tl.constexpr = False,
+    HEAD_MAJOR: tl.constexpr = False,
+    ALIGNED: tl.constexpr = False,
 ):
     block = tl.program_id(0)
     if WIDE_SEQUENCE_INDICES:
@@ -240,26 +244,25 @@ def _corex_flash_bwd_dq(
     m = (block * BM + tl.arange(0, BM)).to(tl.int64)
     n = tl.arange(0, BN).to(tl.int64)
     d = tl.arange(0, BD)
-    qi = ((q0 + m[:, None]) * HQ + head) * DIM + d[None, :]
-    qm = (m[:, None] < sq) & (d[None, :] < DIM)
+    q_out = ((q0 + m) * HQ + head) * DIM
+    q_base = q_out
+    if HEAD_MAJOR:
+        q_base = ((batch * HQ + head) * sq + m) * DIM
+    qi = q_base[:, None] + d[None, :]
+    q_valid = (m < sq) if not ALIGNED else tl.full((BM,), True, tl.int1)
+    qm = q_valid[:, None] & (d[None, :] < DIM)
     q = tl.load(Q + qi, qm, 0)
     do = tl.load(DO + qi, qm, 0)
     o = tl.load(O + qi, qm, 0).to(tl.float32)
-    if DIM == 128 and DROPOUT and Q.dtype.element_ty == tl.float16:
-        delta = _corex_rowsum128_dropout(
-            O, DO, ((q0 + m) * HQ + head) * DIM, m < sq, BM
-        )
+    if DIM == 128 and (DROPOUT and Q.dtype.element_ty == tl.float16):
+        delta = _corex_rowsum128_dropout(O, DO, q_base, q_valid, BM)
     elif DIM == 128 and not DROPOUT:
-        delta = _corex_rowsum128_grouped(
-            O, DO, ((q0 + m) * HQ + head) * DIM, m < sq, BM
-        )
+        delta = _corex_rowsum128_grouped(O, DO, q_base, q_valid, BM)
     else:
-        delta = _aten_flash_delta(
-            o, do, O, DO, ((q0 + m) * HQ + head) * DIM, m < sq, DIM, BM
-        )
+        delta = _aten_flash_delta(o, do, O, DO, q_base, q_valid, DIM, BM)
     if WRITE_DELTA:
-        tl.store(DELTA + head * total_q + q0 + m, delta, m < sq)
-    lse = tl.load(LSE + lbase + m * LT, m < sq, float("inf"))
+        tl.store(DELTA + head * total_q + q0 + m, delta, q_valid)
+    lse = tl.load(LSE + lbase + m * LT, q_valid, float("inf"))
     # For D80/D96 dropout the short kernel uses the precombined scale
     # and a single FP32 accumulator. The split kernels round partials.
     SPLIT_DROPOUT: tl.constexpr = (
@@ -267,8 +270,7 @@ def _corex_flash_bwd_dq(
     ) and STATE_FORMAT == "corex_log2"
     ROUND_PARTIAL: tl.constexpr = (
         DIM == 128
-        or (DIM == 80 and not DROPOUT)
-        or (SPLIT_DROPOUT and (DIM == 80 or DIM == 96))
+        or ((DIM == 80 and not DROPOUT) or (SPLIT_DROPOUT and (DIM == 80 or DIM == 96)))
     ) and not FULL_PRECISION
     dq = tl.full((BM, BD), 0, tl.float32)
     dq_partial = tl.full((BM, BD), 0, tl.float32)
@@ -281,8 +283,14 @@ def _corex_flash_bwd_dq(
         hi = tl.minimum(sk, (block + 1) * BM + offset + WR)
     for tile in range(lo // BN, tl.cdiv(tl.maximum(hi, 0), BN)):
         kn = tile * BN + n
-        ki = ((k0 + kn[:, None]) * HK + head // (HQ // HK)) * DIM + d[None, :]
-        km = (kn[:, None] < sk) & (d[None, :] < DIM)
+        head_k = head // (HQ // HK)
+        k_base = ((k0 + kn) * HK + head_k) * DIM
+        if HEAD_MAJOR:
+            k_base = ((batch * HK + head_k) * sk + kn) * DIM
+        ki = k_base[:, None] + d[None, :]
+        km = d[None, :] < DIM
+        if not ALIGNED:
+            km = km & (kn[:, None] < sk)
         k = tl.load(K + ki, km, 0)
         v = tl.load(V + ki, km, 0)
         p = _corex_flash_probability(
@@ -300,11 +308,13 @@ def _corex_flash_bwd_dq(
             WR,
             TOP_LEFT_CAUSAL,
             DIM == 128 or (SPLIT_DROPOUT and (DIM == 80 or DIM == 96)),
+            ALIGNED,
         )
         dp = tl.dot(do, tl.trans(v))
         # A zero probability does not suppress a NaN in those lanes.
-        dp_valid = (m[:, None] < sq) & (kn[None, :] < sk)
-        dp = tl.where(dp_valid, dp, 0.0)
+        if not ALIGNED:
+            dp_valid = (m[:, None] < sq) & (kn[None, :] < sk)
+            dp = tl.where(dp_valid, dp, 0.0)
         if DROPOUT:
             dp *= _corex_flash_dropout(
                 RNG,
@@ -323,8 +333,9 @@ def _corex_flash_bwd_dq(
         ds = _corex_flash_ds(
             p, dp, delta, threshold, drop_scale, SPLIT_DROPOUT and DIM == 80, DROPOUT
         )
-        ds_valid = (m[:, None] < sq) & (kn[None, :] < sk)
-        ds = tl.where(ds_valid, ds, 0.0)
+        if not ALIGNED:
+            ds_valid = (m[:, None] < sq) & (kn[None, :] < sk)
+            ds = tl.where(ds_valid, ds, 0.0)
         if ROUND_PARTIAL:
             # Native MR stores each scaled 128-key partial in the input dtype
             # before adding it to the input-dtype running dQ.
@@ -339,11 +350,12 @@ def _corex_flash_bwd_dq(
             dq += tl.dot(ds, k.to(tl.float32), input_precision="ieee")
         else:
             dq += tl.dot(ds.to(q.dtype), k)
+    dq_offsets = q_out[:, None] + d[None, :]
     if ROUND_PARTIAL:
-        tl.store(DQ + qi, tl.where(sk > 0, dq, 0.0), qm)
+        tl.store(DQ + dq_offsets, tl.where(sk > 0, dq, 0.0), qm)
     else:
         tl.store(
-            DQ + qi,
+            DQ + dq_offsets,
             tl.where(sk > 0, dq * scale, 0.0),
             qm,
         )
@@ -391,6 +403,8 @@ def _corex_flash_bwd_dkv(
     HEAD_OFFSET: tl.constexpr = 0,
     COMPUTE_DELTA: tl.constexpr = False,
     FULL_PRECISION: tl.constexpr = False,
+    HEAD_MAJOR: tl.constexpr = False,
+    ALIGNED: tl.constexpr = False,
 ):
     block = tl.program_id(0)
     if WIDE_SEQUENCE_INDICES:
@@ -412,7 +426,7 @@ def _corex_flash_bwd_dkv(
         q0, k0 = batch * sq, batch * sk
         lbase = batch * LB
     row = tl.arange(0, BM)
-    if DIM == 128 and DROPOUT and Q.dtype.element_ty == tl.float16:
+    if DIM == 128 and (DROPOUT and Q.dtype.element_ty == tl.float16):
         # Match the FP16 dS lane order in the native 8-query groups.
         # Apply the same permutation to Q, dO, LSE and dropout coordinates.
         m = ((row // 8) * 8 + (row % 2) * 4 + (row % 8) // 2).to(tl.int64)
@@ -420,8 +434,14 @@ def _corex_flash_bwd_dkv(
         m = ((BM // 16 - 1 - row // 16) * 16 + row % 16).to(tl.int64)
     n = (block * BN + tl.arange(0, BN)).to(tl.int64)
     d = tl.arange(0, BD)
-    ki = ((k0 + n[:, None]) * HK + head_k) * DIM + d[None, :]
-    km = (n[:, None] < sk) & (d[None, :] < DIM)
+    k_out = ((k0 + n) * HK + head_k) * DIM
+    k_base = k_out
+    if HEAD_MAJOR:
+        k_base = ((batch * HK + head_k) * sk + n) * DIM
+    ki = k_base[:, None] + d[None, :]
+    km = d[None, :] < DIM
+    if not ALIGNED:
+        km = km & (n[:, None] < sk)
     k = tl.load(K + ki, km, 0)
     v = tl.load(V + ki, km, 0)
     dk = tl.full((BN, BD), 0, tl.float32)
@@ -448,23 +468,23 @@ def _corex_flash_bwd_dkv(
         dk_partial = tl.full((BN, BD), 0, tl.float32)
         for tile in range(lo // BM, tl.cdiv(tl.maximum(hi, 0), BM)):
             qm = tile * BM + m
-            qi = ((q0 + qm[:, None]) * HQ + head) * DIM + d[None, :]
-            mask = (qm[:, None] < sq) & (d[None, :] < DIM)
+            q_base = ((q0 + qm) * HQ + head) * DIM
+            if HEAD_MAJOR:
+                q_base = ((batch * HQ + head) * sq + qm) * DIM
+            qi = q_base[:, None] + d[None, :]
+            q_valid = (qm < sq) if not ALIGNED else tl.full((BM,), True, tl.int1)
+            mask = q_valid[:, None] & (d[None, :] < DIM)
             q = tl.load(Q + qi, mask, 0)
             do = tl.load(DO + qi, mask, 0)
             if COMPUTE_DELTA:
                 o = tl.load(O + qi, mask, 0).to(tl.float32)
-                if DIM == 128 and DROPOUT and Q.dtype.element_ty == tl.float16:
-                    delta = _corex_rowsum128_dropout(
-                        O, DO, ((q0 + qm) * HQ + head) * DIM, qm < sq, BM
-                    )
+                if DIM == 128 and (DROPOUT and Q.dtype.element_ty == tl.float16):
+                    delta = _corex_rowsum128_dropout(O, DO, q_base, q_valid, BM)
                 else:
-                    delta = _aten_flash_delta(
-                        o, do, O, DO, ((q0 + qm) * HQ + head) * DIM, qm < sq, DIM, BM
-                    )
+                    delta = _aten_flash_delta(o, do, O, DO, q_base, q_valid, DIM, BM)
             else:
-                delta = tl.load(DELTA + head * total_q + q0 + qm, qm < sq, 0)
-            lse = tl.load(LSE + lbase + head * LH + qm * LT, qm < sq, float("inf"))
+                delta = tl.load(DELTA + head * total_q + q0 + qm, q_valid, 0)
+            lse = tl.load(LSE + lbase + head * LH + qm * LT, q_valid, float("inf"))
             p = _corex_flash_probability(
                 q,
                 k,
@@ -480,10 +500,12 @@ def _corex_flash_bwd_dkv(
                 WR,
                 TOP_LEFT_CAUSAL,
                 DIM == 128 or (SPLIT_DROPOUT and (DIM == 80 or DIM == 96)),
+                ALIGNED,
             )
             dp = tl.dot(do, tl.trans(v))
-            dp_valid = (qm[:, None] < sq) & (n[None, :] < sk)
-            dp = tl.where(dp_valid, dp, 0.0)
+            if not ALIGNED:
+                dp_valid = (qm[:, None] < sq) & (n[None, :] < sk)
+                dp = tl.where(dp_valid, dp, 0.0)
             p_drop = p
             if DROPOUT:
                 keep = _corex_flash_dropout(
@@ -511,8 +533,9 @@ def _corex_flash_bwd_dkv(
                 SPLIT_DROPOUT and DIM == 80,
                 DROPOUT,
             )
-            ds_valid = (qm[:, None] < sq) & (n[None, :] < sk)
-            ds = tl.where(ds_valid, ds, 0.0)
+            if not ALIGNED:
+                ds_valid = (qm[:, None] < sq) & (n[None, :] < sk)
+                ds = tl.where(ds_valid, ds, 0.0)
             if FULL_PRECISION:
                 dk_head += tl.dot(
                     tl.trans(ds), q.to(tl.float32), input_precision="ieee"
@@ -560,8 +583,9 @@ def _corex_flash_bwd_dkv(
             else:
                 dk += (dk_head * scale).to(k.dtype).to(tl.float32)
             dv += dv_head.to(v.dtype).to(tl.float32)
-    tl.store(DK + ki, tl.where(sq > 0, dk, 0.0), km)
-    tl.store(DV + ki, tl.where(sq > 0, dv, 0.0), km)
+    dkv_offsets = k_out[:, None] + d[None, :]
+    tl.store(DK + dkv_offsets, tl.where(sq > 0, dk, 0.0), km)
+    tl.store(DV + dkv_offsets, tl.where(sq > 0, dv, 0.0), km)
 
 
 @triton.jit
@@ -718,7 +742,7 @@ def flash_attention_backward(
     window_size_left=None,
     window_size_right=None,
 ):
-    logger.debug("GEMS COREX FLASH_ATTENTION_BACKWARD")
+    logger.debug("GEMS_ILUVATAR FLASH_ATTENTION_BACKWARD")
     # Validate metadata without reading device values or synchronizing the stream.
     varlen = query.ndim == 3
     rank = 3 if varlen else 4
@@ -886,8 +910,29 @@ def flash_attention_backward(
         or (not padded_lse and (wl >= 0 or (wr >= 0 and not is_causal)))
     )
     launch_options = {"FULL_PRECISION": math_packed, "enable_fp_fusion": False}
-    q, k, v, o, do = (t.contiguous() for t in (query, key, value, out, grad_out))
-    dq, dk, dv = (torch.empty_like(t) for t in (q, k, v))
+    # Repeated reads of long, unmasked D64 sequences benefit from contiguous
+    # per-head storage. Keep the gradient writes in BSHD.
+    head_major = (
+        not varlen
+        and not dropout_p
+        and dim == 64
+        and hq == hk
+        and not is_causal
+        and wl < 0
+        and wr < 0
+        and min(max_q, max_k) >= 1024
+    )
+    if head_major:
+        q, k, v, o, do = (
+            t.transpose(1, 2).contiguous() for t in (query, key, value, out, grad_out)
+        )
+        dq, dk, dv = (
+            torch.empty_like(t, memory_format=torch.contiguous_format)
+            for t in (query, key, value)
+        )
+    else:
+        q, k, v, o, do = (t.contiguous() for t in (query, key, value, out, grad_out))
+        dq, dk, dv = (torch.empty_like(t) for t in (q, k, v))
     if batch == 0:
         if q.numel() or k.numel():
             raise ValueError("zero sequences require empty packed inputs")
@@ -956,10 +1001,35 @@ def flash_attention_backward(
                 **launch_options,
             )
         return dq, dk, dv
+    dq_block_m = dkv_block_m = tile
+    if (
+        not varlen
+        and not dropout_p
+        and dim == 128
+        and hq == hk
+        and max_q == max_k
+        and max_q >= 1024
+        and wl < 0
+    ):
+        # dQ reuses K/V across more queries. dK/dV keeps fewer live score
+        # and gradient rows while accumulating over queries.
+        if wr < 0 or is_causal:
+            dkv_block_m = 32
+        if wr < 0 and not is_causal:
+            dq_block_m = 128
+    split_aligned = (
+        not varlen
+        and not dropout_p
+        and dim in (64, 128)
+        and hq == hk
+        and wl < 0
+        and (wr < 0 or is_causal)
+        and max_k % tile == 0
+    )
     delta = torch.empty((hq, total_q), dtype=torch.float32, device=q.device)
     # Fixed-order, disjoint writes: deterministic in strict/warn/off modes.
     if max_q:
-        _corex_flash_bwd_dq[(triton.cdiv(max_q, tile), batch, hq)](
+        _corex_flash_bwd_dq[(triton.cdiv(max_q, dq_block_m), batch, hq)](
             q,
             k,
             v,
@@ -971,8 +1041,10 @@ def flash_attention_backward(
             cum_seq_q,
             cum_seq_k,
             *common,
-            BM=tile,
+            BM=dq_block_m,
             BN=tile,
+            HEAD_MAJOR=head_major,
+            ALIGNED=split_aligned and max_q % dq_block_m == 0,
             num_warps=num_warps,
             num_stages=1,
             **launch_options,
@@ -991,8 +1063,10 @@ def flash_attention_backward(
             cum_seq_q,
             cum_seq_k,
             *common,
-            BM=tile,
+            BM=dkv_block_m,
             BN=tile,
+            HEAD_MAJOR=head_major,
+            ALIGNED=split_aligned and max_q % dkv_block_m == 0,
             num_warps=num_warps,
             num_stages=1,
             **launch_options,
